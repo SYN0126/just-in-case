@@ -15,7 +15,6 @@ static_assert(BN % TN == 0, "BN must be divisible by TN");
 constexpr int NUM_THREADS = (BM / TM) * (BN / TN);
 static_assert(NUM_THREADS <= 1024, "Too many threads per block");
 constexpr int SMEM_BYTES = (BM * BK + BK * BN) * sizeof(float);
-
 static_assert(SMEM_BYTES <= 48 * 1024, "Shared memory exceeds 48 KiB");
 // ###############################start#########################################################################
 __global__ void gemm(const half* A, const half* B, half* C, int M, int N, int K, float alpha, float beta) {
