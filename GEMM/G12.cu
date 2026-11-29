@@ -134,31 +134,17 @@ __global__ void gemm(const half* A, const half* B, half* C, int M, int N, int K,
 
         for (int z = 0; z < BK; z++) {
             // as的读取
-            //////////////////////////////////////////////////////////////////
-            for (int ys = 0; ys < 2; ++ys) {
-                if (TM % 4 == 0 && BM % 4 == 0) {
-                    int asid = (ai + z * BM + wy * WM + wty * TM + ys * WTM);
-                    ai + z* BK float4* fp = reinterpret_cast<float4*>(&As[asid]);
-                    float4 v = fp[0];
-                    for (int i = 0; i < TM; i += 4) {
-                        reM[ys][i + 0] = v.x;
-                        reM[ys][i + 1] = v.y;
-                        reM[ys][i + 2] = v.z;
-                        reM[ys][i + 3] = v.w;
-                    }
-                } else {
-                    for (int i = 0; i < TM; i++) {
-                        int asid = (ai + z * BM + wy * WM + wty * TM + ys * WTM + i);
-                        reM[ys][i] = As[asid];
-                    }
+
+            for (int ys = 0; ys < 2; ys++) {
+                for (int i = 0; i < TM; i++) {
+                    int asid = ai + z + (wy * WM + wty * TM + ys * WTM + i) * BK;
+                    reM[ys][i] = __half2float(As[asid]);
                 }
             }
-            //////////////////////////////////////////////////////////////////////
             // bs的读取
             for (int xs = 0; xs < 2; xs++) {
                 for (int i = 0; i < TN; i++) {
-                    int tempx = wx * WN + wtx * TN + xs * WTN, obsid = (i * BN + tempx),
-                        bsid = (BN / 8) * (tempx % 8 + z * 8 + i) + tempx / 8 + bi;
+                    int bsid = bi + z * BN + (wx * WN + wtx * TN + xs * WTN + i);
                     reN[xs][i] = Bs[bsid];
                 }
             }
@@ -176,10 +162,6 @@ __global__ void gemm(const half* A, const half* B, half* C, int M, int N, int K,
         }
     };
     // 开始K循环
-    if (dbid == 0 && K > 0) {
-        load(0);
-    }
-    __syncthreads();
 
     for (int k = 0; k < K; k += 2 * BK) {
         // phase1
