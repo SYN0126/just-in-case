@@ -1,5 +1,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+
+#include <cuda/barrier>
 #define BM 128
 #define BN 128
 #define BK 8
@@ -14,7 +16,7 @@ static_assert(BM % TM == 0, "BM must be divisible by TM");
 static_assert(BN % TN == 0, "BN must be divisible by TN");
 constexpr int NUM_THREADS = (BM / WM) * (BN / WN) * WARP_SIZE;
 static_assert(NUM_THREADS <= 1024, "Too many threads per block");
-constexpr int SMEM_BYTES = 2 * (BM * BK + BK * BN) * sizeof(float);
+constexpr int SMEM_BYTES = 2 * (BM * BK + BK * BN) * sizeof(half);
 static_assert(SMEM_BYTES <= 48 * 1024, "Shared memory exceeds 48 KiB");
 // ###############################start#########################################################################
 __global__ void gemm(const half* A, const half* B, half* C, int M, int N, int K, float alpha, float beta) {
@@ -25,25 +27,39 @@ __global__ void gemm(const half* A, const half* B, half* C, int M, int N, int K,
         wty = lane / (WTN / TN), wtx = lane % (WTN / TN);
     // 开辟共享内存
     __shared__ __align__(16) half As[2 * BM * BK], Bs[2 * BK * BN];
+    __shared__ cuda::barrier<cuda::thread_scope_block> fb;
+    __shared__ cuda::barrier<cuda::thread_scope_block> bb;
+
+    auto fbp = &fb;
+    auto bbp = &bb;
+
+    if (tid == 0) {
+        init(&fb, NUM_THREADS);
+        init(&bb, NUM_THREADS);
+    }
+
+    __syncthreads();
     int cr = tid / (BN / TN) * TM, cc = tid % (BN / TN) * TN;
 
     float pdc[2][2][TM][TN] = {0};
 
-    auto load = [&](int k, int s) {
+    auto load = [&](int k, int s, cuda::barrier<cuda::thread_scope_block>& bar) {
         int ao = s * BM * BK;
         int bo = s * BK * BN;
 
         // As的读取
-        if (BK % 4 == 0 && K % 2 == 0) {
+        if (BK % 4 == 0 && K % 4 == 0) {
             for (int idx = tid; idx < BM * BK / 4; idx += NUM_THREADS) {
                 int row = idx / (BK / 4), col = idx % (BK / 4) * 4;
                 if (cRow + row < M && k + col + 3 < K) {
-                    const half2* ptr = reinterpret_cast<const half2*>(&A[(cRow + row) * K + k + col]);
-                    half2 h0 = ptr[0], h1 = ptr[1];
-                    As[(col + 0) + BK * row + ao] = h0.x;
-                    As[(col + 1) + BK * row + ao] = h0.y;
-                    As[(col + 2) + BK * row + ao] = h1.x;
-                    As[(col + 3) + BK * row + ao] = h1.y;
+                    // const half2* ptr = reinterpret_cast<const half2*>(&A[(cRow + row) * K + k + col]);
+                    // half2 h0 = ptr[0], h1 = ptr[1];
+                    // As[(col + 0) + BK * row + ao] = h0.x;
+                    // As[(col + 1) + BK * row + ao] = h0.y;
+                    // As[(col + 2) + BK * row + ao] = h1.x;
+                    // As[(col + 3) + BK * row + ao] = h1.y;
+                    cuda::memcpy_async(&As[col + BK * row + ao], &A[(cRow + row) * K + k + col],
+                                       cuda::aligned_size_t<8>(4 * sizeof(half)), bar);
                 } else {
                     for (int i = 0; i < 4; i++) {
                         if (cRow + row < M && k + col + i < K) {
@@ -73,30 +89,32 @@ __global__ void gemm(const half* A, const half* B, half* C, int M, int N, int K,
                 int row = idx / (BN / 4);
                 int col = idx % (BN / 4) * 4;
 
-                if (k + row < K && cCol + col + 3 < N && N % 2 == 0) {
+                if (k + row < K && cCol + col + 3 < N && N % 4 == 0) {
                     // GMEM -> 寄存器
-                    const half2* ptr = reinterpret_cast<const half2*>(&B[(k + row) * N + cCol + col]);
+                    // const half2* ptr = reinterpret_cast<const half2*>(&B[(k + row) * N + cCol + col]);
 
-                    half2 h0 = ptr[0];
-                    half2 h1 = ptr[1];
+                    // half2 h0 = ptr[0];
+                    // half2 h1 = ptr[1];
 
-                    // 寄存器 -> SMEM
-                    for (int i = 0; i < 4; ++i) {
-                        int bsid = +col + row * BN + i;
+                    // // 寄存器 -> SMEM
+                    // for (int i = 0; i < 4; ++i) {
+                    //     int bsid = col + row * BN + i;
 
-                        float value;
+                    //     float value;
 
-                        if (i == 0)
-                            value = h0.x;
-                        else if (i == 1)
-                            value = h0.y;
-                        else if (i == 2)
-                            value = h1.x;
-                        else
-                            value = h1.y;
+                    //     if (i == 0)
+                    //         value = h0.x;
+                    //     else if (i == 1)
+                    //         value = h0.y;
+                    //     else if (i == 2)
+                    //         value = h1.x;
+                    //     else
+                    //         value = h1.y;
 
-                        Bs[bo + bsid] = value;
-                    }
+                    //     Bs[bo + bsid] = value;
+                    // }
+                    cuda::memcpy_async(&Bs[bo + row * BN + col], &B[(k + row) * N + cCol + col],
+                                       cuda::aligned_size_t<8>(4 * sizeof(half)), bar);
 
                 } else {
                     // 边界或未对齐情况，标量回退
@@ -162,30 +180,22 @@ __global__ void gemm(const half* A, const half* B, half* C, int M, int N, int K,
         }
     };
     // 开始K循环
+    int s = 0;
+    if (K > 0) {
+        load(0, s, *fbp);
+    }
+    for (int k = 0; k + BK < K; k += BK) {
+        load(k + BK, 1 - s, *bbp);
 
-    for (int k = 0; k < K; k += 2 * BK) {
-        // phase1
-        if (dbid == 0) {
-            calc(0);
-        } else {
-            load(k + BK);
-        }
+        fbp->arrive_and_wait();
+        calc(s);
+        s = 1 - s;
+        swap(fbp, bbp);
         __syncthreads();
-        // phase2
-        if (dbid == 0) {
-            calc(1);
-        } else {
-            calc(0);
-        }
-        __syncthreads();
-        if (dbid == 0) {
-            if (k + 2 * BK < K) {
-                load(k + 2 * BK);
-            }
-        } else {
-            calc(1);
-        }
-        __syncthreads();
+    }
+    if (K > 0) {
+        fbp->arrive_and_wait();
+        calc(s);
     }
     // 汇总回C
     for (int ys = 0; ys < 2; ys++) {
