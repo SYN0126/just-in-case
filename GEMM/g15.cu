@@ -1,0 +1,180 @@
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <mma.h>
+
+using namespace nvcuda;
+
+#define BM 128
+#define BN 128
+#define BK 32
+
+#define WM 64
+#define WN 64
+
+#define MMA_M 16
+#define MMA_N 8
+#define MMA_K 8
+
+#define WARP 32
+__device__ __forceinline__ unsigned int pack2(half lo, half hi)
+{
+    return (unsigned int)__half_as_ushort(lo) | ((unsigned int)__half_as_ushort(hi) << 16);
+}
+__device__ __forceinline__ void mma(float *c, unsigned int *a, unsigned int b)
+{
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, "
+        "{%4, %5}, "
+        "{%6}, "
+        "{%0, %1, %2, %3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(b));
+}
+__global__ void gemm(
+    const half *A, const half *B, half *C,
+    int M, int N, int K,
+    float alpha, float beta)
+{
+    int tid = threadIdx.x;
+    int wid = tid / 32;
+    int lane = tid % 32;
+
+    int cRow = blockIdx.y * BM;
+    int cCol = blockIdx.x * BN;
+
+    int wy = wid / (BN / WN);
+    int wx = wid % (BN / WN);
+
+    int wr = wy * WM;
+    int wc = wx * WN;
+
+    int gid = lane / 4;
+    int gtid = lane % 4;
+
+    float acc[WM / MMA_M][WN / MMA_N][MMA_M * MMA_N / WARP] = {0};
+    __shared__ __align__(32) half As[BM * BK];
+    __shared__ __align__(32) half Bs[BK * BN];
+
+    constexpr int THREADS = (BM / WM) * (BN / WN) * WARP;
+    for (int k = 0; k < K; k += BK)
+    {
+        for (int idx = tid; idx < BM * BK; idx += THREADS)
+        {
+            int row = idx / BK;
+            int col = idx % BK;
+
+            if (cRow + row < M && k + col < K)
+            {
+                As[idx] = A[(cRow + row) * K + k + col];
+            }
+            else
+            {
+                As[idx] = __float2half(0.0f);
+            }
+        }
+
+        for (int idx = tid; idx < BK * BN; idx += THREADS)
+        {
+            int row = idx / BN;
+            int col = idx % BN;
+
+            if (k + row < K && cCol + col < N)
+            {
+                Bs[idx] = B[(k + row) * N + cCol + col];
+            }
+            else
+            {
+                Bs[idx] = __float2half(0.0f);
+            }
+        }
+
+        __syncthreads();
+
+        for (int kk = 0; kk < BK; kk += MMA_K)
+        {
+            half ar[WM / MMA_M][MMA_M * MMA_K / WARP];
+
+            for (int i = 0; i < WM / MMA_M; i++)
+            {
+                for (int e = 0; e < MMA_M * MMA_K / WARP; e++)
+                {
+                    int row = wr + i * MMA_M + gid + (e / 2) * 8;
+                    int col = kk + 2 * gtid + e % 2;
+
+                    ar[i][e] = As[row * BK + col];
+                }
+            }
+            half br[WN / MMA_N][MMA_K * MMA_N / WARP];
+
+            for (int j = 0; j < WN / MMA_N; j++)
+            {
+                for (int e = 0; e < MMA_K * MMA_N / WARP; e++)
+                {
+                    int row = kk + 2 * gtid + e;
+                    int col = wc + j * MMA_N + gid;
+
+                    br[j][e] = Bs[row * BN + col];
+                }
+            }
+            unsigned int ap[WM / MMA_M][2];
+            unsigned int bp[WN / MMA_N];
+            for (int i = 0; i < WM / MMA_M; i++)
+            {
+                ap[i][0] = pack2(ar[i][0], ar[i][1]);
+                ap[i][1] = pack2(ar[i][2], ar[i][3]);
+            }
+
+            for (int j = 0; j < WN / MMA_N; j++)
+            {
+                bp[j] = pack2(br[j][0], br[j][1]);
+            }
+            for (int i = 0; i < WM / MMA_M; i++)
+            {
+                for (int j = 0; j < WN / MMA_N; j++)
+                {
+                    mma(acc[i][j], ap[i], bp[j]);
+                }
+            }
+        }
+
+        __syncthreads();
+    }
+
+    for (int i = 0; i < WM / MMA_M; i++)
+    {
+        for (int j = 0; j < WN / MMA_N; j++)
+        {
+            for (int e = 0; e < MMA_M * MMA_N / WARP; e++)
+            {
+                int row = gid + (e / 2) * 8;
+                int col = 2 * gtid + e % 2;
+
+                int cr = cRow + wr + i * MMA_M + row;
+                int cc = cCol + wc + j * MMA_N + col;
+
+                if (cr < M && cc < N)
+                {
+                    float temp = alpha * acc[i][j][e];
+
+                    if (beta != 0.0f)
+                    {
+                        temp += beta * __half2float(C[cr * N + cc]);
+                    }
+
+                    C[cr * N + cc] = __float2half(temp);
+                }
+            }
+        }
+    }
+}
+
+extern "C" void solve(
+    const half *A, const half *B, half *C,
+    int M, int N, int K,
+    float alpha, float beta)
+{
+    dim3 bpg((N + BN - 1) / BN, (M + BM - 1) / BM), tpb((BM / WM) * (BN / WN) * WARP);
+    gemm<<<bpg, tpb>>>(A, B, C, M, N, K, alpha, beta);
+    cudaDeviceSynchronize();
+}
