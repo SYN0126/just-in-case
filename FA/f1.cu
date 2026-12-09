@@ -1,4 +1,3 @@
-// 痛苦回忆版，乘法部分回忆g15-21
 #include <cuda_runtime.h>
 #define BM 128
 #define BN 128
@@ -210,52 +209,57 @@ __global__ void k2(const float *S, const float *V, float *output, int M, int N, 
     sum = smem[8];
 
     // 以上softmax复用结束，以下是softmax与gemm融合的核心部分
+    __shared__ float sm2[8][68];
     int r = blockIdx.x;
     int group = tid / 32, giid = tid % 32;
     // calc
-    int c = group * 512 - 1;
-    float pdc[2] = {0.0f};
-    // for(int s=0;s<2;s++){
-    //     int gid=group+s*32;
-    //     for (int i = 0; i < 512; i++)
-    //     {
-    //         c++;
-    //         if(r<M&&gid<d&&c<N){
-    //             output[r * d + gid] += __expf(S[r * N + c] - tmax) / sum * V[c * d + gid];
-    //         }
-    //     }
-    // }
-    for (int i = 0; i < 512; i++)
+    int chunk = (N + 7) / 8;
+    for (int base = 0; base < d; base += 64)
     {
-        c++;
-        float p = __expf(S[c] - tmax) / sum;
-        pdc[0] += p * V[c * d + giid];
-        pdc[1] += p * V[c * d + giid + 32];
-    }
-    float sm2[8][68];
-    sm2[group][giid] = pdc[0];
-    sm2[group][giid + 32] = pdc[1];
-    __syncthreads();
-    // reduce
-    int ngroup = tid / 8, ngiid = tid % 8;
-    float fn = sm2[ngiid][ngroup], bn = sm2[ngiid][ngroup + 32];
-#pragma unroll
-    for (int offset = 4; offset > 0; offset >>= 1)
-    {
-        fn += __shfl_down_sync(0xffffffff, fn, offset, 8);
-        bn += __shfl_down_sync(0xffffffff, bn, offset, 8);
-    }
-    if (ngiid == 0)
-    {
-        output[ngroup] = fn;
-        output[ngroup + 32] = bn;
-    }
+        int c = group * chunk - 1;
+        float pdc[2] = {0.0f};
 
-    // 旧的写回
-    //  for (int idx = tid; idx < N; idx += blockDim.x)
-    //  {
-    //      output[idx] = __expf(input[idx] - tmax) / sum;
-    //  }
+        for (int i = 0; i < chunk; i++)
+        {
+            c++;
+
+            if (c < N)
+            {
+                float p = __expf(S[c] - tmax) / sum;
+
+                if (giid + base < d)
+                    pdc[0] += p * V[c * d + giid + base];
+
+                if (giid + base + 32 < d)
+                    pdc[1] += p * V[c * d + giid + 32 + base];
+            }
+        }
+        sm2[group][giid] = pdc[0];
+        sm2[group][giid + 32] = pdc[1];
+        __syncthreads();
+        // reduce
+        int ngroup = tid / 8, ngiid = tid % 8;
+        float fn = sm2[ngiid][ngroup], bn = sm2[ngiid][ngroup + 32];
+#pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1)
+        {
+            fn += __shfl_down_sync(0xffffffff, fn, offset, 8);
+            bn += __shfl_down_sync(0xffffffff, bn, offset, 8);
+        }
+        if (ngiid == 0)
+        {
+            if (base + ngroup < d)
+            {
+                output[ngroup + base] = fn;
+            }
+            if (base + ngroup + 32 < d)
+            {
+                output[ngroup + 32 + base] = bn;
+            }
+        }
+
+        __syncthreads();
+    }
 }
 
 // Q, K, V, output are device pointers
